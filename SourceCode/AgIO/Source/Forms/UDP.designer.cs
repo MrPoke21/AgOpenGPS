@@ -304,6 +304,29 @@ namespace AgIO
 
         #region Send UDP
 
+        public void SendNtripDatagram(byte[] data)
+        {
+            IPEndPoint endPoint = epNtrip;
+            Socket socket = UDPSocket;
+            if (!isUDPNetworkConnected || endPoint == null || socket == null || data == null || data.Length == 0) return;
+
+            try
+            {
+                socket.BeginSendTo(data, 0, data.Length, SocketFlags.None, endPoint, new AsyncCallback(SendDataUDPAsync), null);
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        public void SetNtripEndpoint(int port)
+        {
+            epNtrip = new IPEndPoint(IPAddress.Parse(
+                Properties.Settings.Default.etIP_SubnetOne.ToString() + "." +
+                Properties.Settings.Default.etIP_SubnetTwo.ToString() + "." +
+                Properties.Settings.Default.etIP_SubnetThree.ToString() + ".255"), port);
+        }
+
         private void RecordRespondedModuleIP(string senderIp)
         {
             if (string.IsNullOrEmpty(senderIp)) return;
@@ -458,7 +481,7 @@ namespace AgIO
                 return;
             }
 
-            if (!isViewAdvanced) return;
+            if (!isViewAdvanced || !isAppInFocus) return;
 
             lblPing.Text = ping;
             lblSteerAngle.Text = steerAngle;
@@ -477,7 +500,7 @@ namespace AgIO
                 return;
             }
 
-            if (!isViewAdvanced) return;
+            if (!isViewAdvanced || !isAppInFocus) return;
 
             lblPingMachine.Text = ping;
             lbl1To8.Text = inputs1To8;
