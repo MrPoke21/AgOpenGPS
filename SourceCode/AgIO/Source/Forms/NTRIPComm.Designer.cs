@@ -1,174 +1,374 @@
-﻿using System;
+using System;
+using System.Drawing;
 using System.Text;
-using System.Net;
-using System.Net.Sockets;
 using System.Windows.Forms;
-using System.Globalization;
 using System.IO.Ports;
-using System.Collections.Generic;
-using System.Linq;
 using AgLibrary.Logging;
-
-// Declare the delegate prototype to send data back to the form
-delegate void UpdateRTCM_Data(byte[] data);
+using AgLibrary.Ntrip;
 
 namespace AgIO
 {
     public partial class FormLoop
     {
-        //for the NTRIP CLient counting
+        // NTRIP over the internet runs in NtripHost (AgLibrary.Ntrip) on its own threads: connecting,
+        // retrying, framing and pacing the corrections never touch this form. This file only starts
+        // and stops it, feeds it the position once a second and shows its status.
+        // Serial radio and serial pass-through still use the flags and counters below.
+        internal NtripHost ntripHost;
+
+        // The client from before the rewrite, for users who need a way out in the field
+        // (Settings -> NTRIP -> "Use the old NTRIP client"). Internet NTRIP only, no fallback.
+        internal LegacyNtripClient legacyNtrip;
+
+        // The legacy client reads the main service of the profile and cannot open a radio, so a profile with a serial radio as
+        // main source always uses the new client, whatever the (global) preference for the old one says.
+        private static bool UseLegacyNtrip
+        {
+            get
+            {
+                if (!Properties.Settings.Default.setNTRIP_useLegacyClient) return false;
+                NtripProfileSet active = NtripProfiles.LoadActive();
+                return active == null || !active.MainIsRadio;
+            }
+        }
+
+        //counts seconds for the radio / serial pass-through connect and watchdog
         private int ntripCounter = 10;
 
-        private Socket clientSocket;                      // Server connection
-        private byte[] casterRecBuffer = new byte[2800];    // Recieved data buffer
-
-        //Send GGA back timer
-        Timer tmr;
-
-        private string mount;
-        private string username;
-        private string password;
-
-        public string broadCasterIP;
-        private int broadCasterPort;
-
-        private int sendGGAInterval = 0;
-        private string GGASentence;
+        //the settings window stores the address it resolved here
 
         public uint tripBytes = 0;
         private int toUDP_Port = 0;
         private int NTRIP_Watchdog = 100;
 
+        //NTRIP over the internet is switched on
         public bool isNTRIP_RequiredOn = false;
+
+        //radio / serial pass-through is connected (for NTRIP see ntripHost.Status)
         public bool isNTRIP_Connected = false;
         public bool isNTRIP_Starting = false;
         public bool isNTRIP_Connecting = false;
-        public bool isNTRIP_Sending = false;
-        public bool isRunGGAInterval = false;
-
-        //true once the HTTP request has been sent to the caster, reset on every reconnect
-        private bool isNTRIP_AuthSent = false;
-
-        //counts real RTCM bytes received since the caster accepted the connection - a caster
-        //can send "200 OK" and still reject the mountpoint by closing before any real data flows
-        private uint bytesSinceConnected = 0;
 
         public bool isRadio_RequiredOn = false;
         public bool isSerialPass_RequiredOn = false;
         internal SerialPort spRadio = new SerialPort("Radio", 9600, Parity.None, 8, StopBits.One);
 
-        List<int> rList = new List<int>();
-        List<int> aList = new List<int>();
+        private long lastNtripBytesReceived;
 
-        //set up connection to Caster
+        //every second: the NTRIP client status on the labels, radio / serial pass-through connect logic
         private void DoNTRIPSecondRoutine()
         {
-            //count up the ntrip clock only if everything is alive
-            if (isNTRIP_RequiredOn || isRadio_RequiredOn || isSerialPass_RequiredOn)
+            if (isNTRIP_RequiredOn)
+            {
+                if (legacyNtrip != null && legacyNtrip.IsRunning) UpdateNtripFromLegacy();
+                else UpdateNtripFromHost();
+            }
+
+            //count up the clock only if everything is alive
+            if (isRadio_RequiredOn || isSerialPass_RequiredOn)
             {
                 IncrementNTRIPWatchDog();
-            }
 
-            //Have we NTRIP connection
-            if (isNTRIP_RequiredOn && !isNTRIP_Connected && !isNTRIP_Connecting)
-            {
-                if (!isNTRIP_Starting && ntripCounter > 20)
+                if (!isNTRIP_Connected && !isNTRIP_Connecting && !isNTRIP_Starting)
                 {
                     StartNTRIP();
                 }
             }
 
-            if ((isRadio_RequiredOn || isSerialPass_RequiredOn) && !isNTRIP_Connected && !isNTRIP_Connecting)
+            //radio and serial pass-through show on the same status card as NTRIP
+            if ((isRadio_RequiredOn || isSerialPass_RequiredOn) && isUiActive)
             {
-                if (!isNTRIP_Starting)
-                {
-                    StartNTRIP();
-                }
+                RefreshNtripCard();
+            }
+        }
+
+        //position in, status out - runs on the UI thread, once a second
+        private void UpdateNtripFromHost()
+        {
+            NtripHost host = ntripHost;
+            if (host == null) return;
+
+            host.UpdatePosition(latitude, longitude, fixQualityData, satellitesData, hdopData, altitudeData, ageData);
+
+            int datagrams;
+            int bytesOut;
+            double bytesPerSecond;
+            host.TakeTraffic(out datagrams, out bytesOut, out bytesPerSecond);
+            traffic.cntrGPSIn += datagrams;
+            traffic.cntrGPSInBytes += bytesOut;
+
+            //one snapshot of the client per cycle: every look at the status copies it, so the card gets this one too
+            ManagerStatus snapshot = host.Manager;
+            NtripStatus st = snapshot != null ? snapshot.Status : new NtripStatus();
+
+            //bytes from the caster since the last look (the client counts per session)
+            long received = st.BytesReceived;
+            tripBytes += (uint)(received >= lastNtripBytesReceived ? received - lastNtripBytesReceived : received);
+            lastNtripBytesReceived = received;
+
+            isNTRIP_Connected = st.State == NtripState.Streaming || st.State == NtripState.Connected;
+
+            //nobody looks at the labels: minimized, or another window is in use
+            if (!isUiActive) return;
+
+            lblToGPS.Text = bytesPerSecond < 1 ? "---" : bytesOut.ToString();
+
+            RefreshNtripCard(snapshot);
+        }
+
+        //the old client: its one-second routine, then the same counters and card as the new one
+        private void UpdateNtripFromLegacy()
+        {
+            LegacyNtripClient legacy = legacyNtrip;
+            legacy.DoSecondRoutine();
+
+            uint received = legacy.BytesReceived;
+            tripBytes += received >= lastNtripBytesReceived ? (uint)(received - lastNtripBytesReceived) : received;
+            lastNtripBytesReceived = received;
+
+            isNTRIP_Connected = legacy.IsConnected;
+
+            int bytesOut = legacy.TakeBytesToGps();
+
+            //nobody looks at the labels: minimized, or another window is in use
+            if (!isUiActive) return;
+
+            lblToGPS.Text = bytesOut == 0 ? "---" : bytesOut.ToString();
+
+            RefreshNtripCard();
+        }
+
+        //the status card for the old client
+        private void RefreshLegacyCard()
+        {
+            legacyNtrip.GetStatus(out string headline, out NtripLight light);
+            string received = (tripBytes >> 10).ToString("###,###,##0") + " kb received";
+            ntripCard.Alert = false;
+            ntripCard.SetStatus(headline + " (old client)", light, legacyNtrip.Host + "\n" + legacyNtrip.Mount, received, "Stop");
+        }
+
+        //the lines of the "are the corrections good?" list, also used by the details and the support report.
+        //The caster is given the fixed position when NTRIP is set to Fixed Position, so the distance to the base is measured from there.
+        internal System.Collections.Generic.IReadOnlyList<CheckItem> BuildNtripChecks(NtripStatus st)
+        {
+            NtripHost host = ntripHost;
+            bool fixedPosition = host != null && host.UsesFixedPosition;
+            double fromLat = fixedPosition ? host.FixedLatitude : latitude;
+            double fromLon = fixedPosition ? host.FixedLongitude : longitude;
+            return CorrectionChecks.Build(st, fixQualityData, ageData, fromLat, fromLon, fixedPosition);
+        }
+
+        //the status card and the "are the corrections good?" list in the main window;
+        //the once-a-second update hands in its snapshot of the client, other callers get a fresh one
+        private void RefreshNtripCard(ManagerStatus snapshot = null)
+        {
+            if (ntripCard == null || !ntripCard.Visible) return;
+
+            if (isRadio_RequiredOn || isSerialPass_RequiredOn)
+            {
+                RefreshRadioCard();
+                return;
             }
 
-            if (isNTRIP_Connecting)
+            if (isNTRIP_RequiredOn && legacyNtrip != null && legacyNtrip.IsRunning)
             {
-                if (ntripCounter > 29)
-                {
-                    Log.EventWriter("NTRIP - Not connecting to caster (generic connecting-phase timeout)");
-                    Log.FileSaveSystemEvents(); //flush immediately for live diagnostics
-                    TimedMessageBox(1500, "Connection Problem", "Not Connecting To Caster");
-                    ReconnectRequest();
-                }
-                if (clientSocket != null && clientSocket.Connected)
-                {
-                    SendAuthorization();
-                }
+                RefreshLegacyCard();
+                return;
             }
 
-            if (isNTRIP_RequiredOn || isRadio_RequiredOn)
+            if (!isNTRIP_RequiredOn || ntripHost == null)
             {
-                //pbarNtripMenu.Value = unchecked((byte)(tripBytes * 0.02));
-                lblNTRIPBytes.Text = ((tripBytes >> 10)).ToString("###,###,### kb");
-
-                //Bypass if sleeping
-                if (focusSkipCounter != 0)
+                var s = Properties.Settings.Default;
+                string off = s.setNTRIP_isOn ? "NTRIP Off" : s.setRadio_isOn ? "Radio Off" : "Serial pass Off";
+                ntripCard.Alert = false;
+                ntripCard.SetStatus(off, NtripLight.Off, "", "", "Start");
+                if (ntripChecks.Visible)
                 {
-                    //update byte counter and up counter
-                    if (ntripCounter > 59) btnStartStopNtrip.Text = (ntripCounter >> 6) + " Min";
-                    else if (ntripCounter < 60 && ntripCounter > 25) btnStartStopNtrip.Text = ntripCounter + " Secs";
-                    else btnStartStopNtrip.Text = "In " + (Math.Abs(ntripCounter - 25)) + " secs";
+                    ntripChecks.SetChecks(CorrectionChecks.Build(new NtripStatus(), fixQualityData, ageData));
+                    // stopped: nothing to switch (the host keeps its manager, but must not be asked to switch)
+                    ntripChecks.SetSwitch("", false, ButtonTone.Neutral);
+                }
+                return;
+            }
 
-                    //watchdog for Ntrip
-                    if (isNTRIP_Connecting)
-                    {
-                        lblWatch.Text = "Authourizing";
-                    }
-                    else
-                    {
-                        if (isNTRIP_RequiredOn && NTRIP_Watchdog > 10)
-                        {
-                            lblWatch.Text = "Waiting";
-                        }
-                        else
-                        {
-                            lblWatch.Text = "Listening";
+            ManagerStatus ms = snapshot ?? ntripHost.Manager;
+            NtripStatus st = ms != null ? ms.Status : new NtripStatus();
+            NtripProfile profile = ntripHost.Profile;
+            string source = profile == null ? (ntripHost.MainRadio == null ? "" : "Radio\n" + ntripHost.MainRadio) : profile.Host + "\n" + profile.Mount;
+            if (ms != null && ms.Active == SourceRole.Fallback) source = ms.Using.Replace("Fallback: ", "Fallback:\n");
+            string received = (tripBytes >> 10).ToString("###,###,##0") + " kb received";
+            bool running = st.State == NtripState.Streaming || st.State == NtripState.Connecting
+                || st.State == NtripState.Connected || st.State == NtripState.Waiting;
 
-                            if (isNTRIP_RequiredOn)
-                            {
-                                lblWatch.Text += " NTRIP";
-                            }
-                            else if (isRadio_RequiredOn)
-                            {
-                                lblWatch.Text += " Radio";
-                            }
-                        }
-                    }
+            ntripCard.Alert = ms != null && ms.Active == SourceRole.Fallback;
+            ntripCard.SetStatus(st.Headline, st.Light, source, received, running ? "Stop" : "Start");
+            if (ntripChecks.Visible)
+            {
+                ntripChecks.SetChecks(BuildNtripChecks(st));
+                if (ms == null || !ms.FallbackConfigured) ntripChecks.SetSwitch("", false, ButtonTone.Neutral);
+                else if (ms.Active == SourceRole.Main) ntripChecks.SetSwitch("Switch to fallback", true, ButtonTone.Neutral);
+                else if (ms.MainPaused) ntripChecks.SetSwitch("Try the main service again", true, ButtonTone.Neutral);
+                else ntripChecks.SetSwitch("Switch back to main", true, ms.MainBack ? ButtonTone.Positive : ButtonTone.Neutral);
+            }
+        }
 
-                    if (sendGGAInterval > 0 && isNTRIP_Sending)
-                    {
-                        lblWatch.Text = "Send GGA";
-                        isNTRIP_Sending = false;
-                    }
+        //the status card for a serial radio or serial pass-through (no internet involved)
+        private void RefreshRadioCard()
+        {
+            string name = isRadio_RequiredOn ? "Radio" : "Serial pass";
+            string port = Properties.Settings.Default.setPort_portNameRadio;
+            string received = (tripBytes >> 10).ToString("###,###,##0") + " kb received";
+
+            if (!isNTRIP_Connected)
+                ntripCard.SetStatus("Opening " + name + "...", NtripLight.Info, port, received, "Stop");
+            else if (isRadio_RequiredOn && NTRIP_Watchdog > 10)
+                ntripCard.SetStatus(name + " waiting for data", NtripLight.Warn, port, received, "Stop");
+            else
+                ntripCard.SetStatus(name + " Active", NtripLight.Ok, port, received, "Stop");
+
+            if (ntripChecks.Visible) ntripChecks.SetChecks(new CheckItem[0]);
+        }
+
+        private void ntripCard_ButtonClicked(object sender, EventArgs e)
+        {
+            if (Properties.Settings.Default.setNTRIP_isOn || Properties.Settings.Default.setRadio_isOn)
+            {
+                // The client gave up (wrong login or mountpoint): the button starts it again
+                if (isNTRIP_RequiredOn && ntripHost != null && ntripHost.Status.State == AgLibrary.Ntrip.NtripState.GaveUp)
+                {
+                    StartNtripHost();
+                    RefreshNtripCard();
+                    return;
+                }
+
+                if (isNTRIP_RequiredOn || isRadio_RequiredOn)
+                {
+                    ShutDownNTRIP();
+                    isNTRIP_RequiredOn = false;
+                    isRadio_RequiredOn = false;
+                }
+                else
+                {
+                    isNTRIP_RequiredOn = Properties.Settings.Default.setNTRIP_isOn;
+                    isRadio_RequiredOn = Properties.Settings.Default.setRadio_isOn;
+                    if (isNTRIP_RequiredOn) StartNtripHost();
+                }
+
+                RefreshNtripCard();
+            }
+            else
+            {
+                TimedMessageBox(2000, "Turn on NTRIP", "NTRIP Client Not Set Up");
+            }
+        }
+
+        private void ntripChecks_SwitchClicked(object sender, EventArgs e)
+        {
+            NtripHost host = ntripHost;
+            if (host == null || !host.IsRunning) return;
+            ManagerStatus ms = host.Manager;
+            if (ms == null) return;
+
+            if (ms.Active == SourceRole.Main)
+            {
+                AskNtrip("Switch to the fallback?",
+                    "Your GPS may lose RTK for a moment, and your position can shift a little if the two base stations use different coordinates.",
+                    host.SwitchToFallback);
+            }
+            else if (ms.MainPaused)
+            {
+                host.TryMainAgain();
+            }
+            else
+            {
+                AskNtrip("Switch back to the main service?", "Your GPS may lose RTK for a moment.", host.SwitchBackToMain);
+            }
+        }
+
+        private bool ntripQuestionOpen;
+
+        //Advanced settings: all NTRIP error messages and notices can be turned off; the log still gets them
+        internal static bool NtripMessagesOn => Properties.Settings.Default.setNTRIP_showErrors;
+
+        //an error message of the old NTRIP client, which obeys the same setting
+        public void NtripErrorBox(int timeout, string title, string message)
+        {
+            Log.EventWriter("NTRIP - " + title + ": " + message);
+            if (NtripMessagesOn) TimedMessageBox(timeout, title, message);
+        }
+
+        //a question with Yes and Cancel; a second question while one is open is skipped
+        private void AskNtrip(string title, string message, Action onYes, bool showCancel = true)
+        {
+            if (ntripQuestionOpen) return;
+
+            // One FormYes at a time: a question or notice always takes the place of an open outage alert.
+            CloseNtripAlert();
+
+            ntripQuestionOpen = true;
+            try
+            {
+                using (var dialog = new FormYes(title + "\r\n\r\n" + message, showCancel))
+                {
+                    // No owner: a dialog owned by a minimized AgIO stays hidden. It is topmost, so it shows over AgOpenGPS.
+                    if (dialog.ShowDialog() == DialogResult.OK) onYes();
                 }
             }
-            else if (isSerialPass_RequiredOn)
+            finally
             {
-                //pbarNtripMenu.Value = unchecked((byte)(tripBytes * 0.02));
-                lblNTRIPBytes.Text = ((tripBytes >> 10)).ToString("###,###,### kb");
+                ntripQuestionOpen = false;
+            }
+        }
 
-                //update byte counter and up counter
-                if (ntripCounter > 59) btnStartStopNtrip.Text = (ntripCounter >> 6) + " Min";
-                else if (ntripCounter < 60 && ntripCounter > 22) btnStartStopNtrip.Text = ntripCounter + " Secs";
-                else btnStartStopNtrip.Text = "In " + (Math.Abs(ntripCounter - 22)) + " secs";
+        //notices about switching between the main service and the fallback
+        private void OnNtripNotice(NoticeKind kind, string title, string message)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+
+            try
+            {
+                BeginInvoke((MethodInvoker)(() =>
+                {
+                    Log.EventWriter("NTRIP - " + title + ": " + message);
+                    if (!NtripMessagesOn) return;
+
+                    // The switching notice is the better story: it replaces an open outage alert.
+                    CloseNtripAlert();
+
+                    if (kind == NoticeKind.MainBack) AskNtrip(title, message, () => ntripHost.SwitchBackToMain());
+                    else if (kind == NoticeKind.MainFailing) AskNtrip(title, message, () => ntripHost.SwitchToFallback());
+                    else AskNtrip(title, message, () => { }, false);
+                }));
+            }
+            catch (InvalidOperationException)
+            {
+                //closing
+            }
+        }
+
+        private void ntripChecks_DetailsClicked(object sender, EventArgs e)
+        {
+            ShowNtripDetails();
+        }
+
+        private void ShowNtripDetails()
+        {
+            using (var form = new FormNtripDetails(this))
+            {
+                form.ShowDialog(this);
             }
         }
 
         public void ConfigureNTRIP()
         {
-            lblWatch.Text = "Wait GPS";
-            lblMessages.Text = "Reading...";
-            lblNTRIP_IP.Text = "";
-            lblMount.Text = "";
 
-            aList.Clear();
-            rList.Clear();
-            lblMessages.Text = "Reading....";
+            StopNtripHost();
+
+            //an older settings file keeps the service in loose settings: make an NTRIP profile of it once
+            NtripProfiles.MigrateLooseSettings();
+
+            //NTRIP, a radio and serial pass-through are alternatives: never more than one of them runs
+            OneCorrectionSourceOnly();
 
             //start NTRIP if required
             isNTRIP_RequiredOn = Properties.Settings.Default.setNTRIP_isOn;
@@ -181,164 +381,236 @@ namespace AgIO
                 ntripCounter = 20;
             }
 
-            if (isNTRIP_RequiredOn || isRadio_RequiredOn || isSerialPass_RequiredOn)
-            {
-                btnStartStopNtrip.Visible = true;
-                btnStartStopNtrip.Visible = true;
-                lblWatch.Visible = true;
-                lblNTRIPBytes.Visible = true;
-                lblToGPS.Visible = true;
-                lblMount.Visible = true;
-                lblNTRIP_IP.Visible = true;
-            }
-            else
-            {
-                btnStartStopNtrip.Visible = false;
-                btnStartStopNtrip.Visible = false;
-                lblWatch.Visible = false;
-                lblNTRIPBytes.Visible = false;
-                lblToGPS.Visible = false;
-                lblMount.Visible = false;
-                lblNTRIP_IP.Visible = false;
-            }
+            bool anySource = isNTRIP_RequiredOn || isRadio_RequiredOn || isSerialPass_RequiredOn;
+            bool radioOrPass = isRadio_RequiredOn || isSerialPass_RequiredOn;
 
-            btnStartStopNtrip.Text = "Off";
+            //one status card for NTRIP, radio and serial pass-through
+            ntripCard.Visible = Properties.Settings.Default.setNTRIP_isOn || radioOrPass;
+            //the checks and the switch belong to the new client; the list is part of the main window
+            ntripChecks.Visible = isNTRIP_RequiredOn && !UseLegacyNtrip;
+            lblToGPS.Visible = anySource;
+
+            if (isNTRIP_RequiredOn) StartNtripHost();
+
+            //a client that could not start leaves the list empty and the card on "NTRIP Off", with the reason on the screen
+            ntripChecks.Visible = isNTRIP_RequiredOn && !UseLegacyNtrip;
+            RefreshNtripCard();
+            UpdateSourceMenus();
         }
 
-        //once we have a known caster IP, only re-resolve this often - a blocking DNS
-        //lookup on every single reconnect attempt can freeze the UI thread during
-        //a network/DNS outage
-        private static readonly TimeSpan casterResolveInterval = TimeSpan.FromSeconds(30);
-        private DateTime lastCasterResolveTime = DateTime.MinValue;
-
-        // Resolve the caster hostname/URL to an IPv4 address. Updates broadCasterIP (and
-        // persists the setting) only when a new address is found; on failure the previous
-        // broadCasterIP is left untouched so a temporary DNS hiccup doesn't stop reconnects.
-        private bool ResolveCasterIP()
+        // NTRIP, a standalone radio and serial pass-through are alternatives. While one of them is switched on in the settings,
+        // the settings of the others are greyed out, with the way out in the hint: switch the one that is on off first.
+        // (The switch of NTRIP is in its profile list, which stays open while NTRIP is on.)
+        private void UpdateSourceMenus()
         {
-            if (!string.IsNullOrEmpty(broadCasterIP) && DateTime.UtcNow - lastCasterResolveTime < casterResolveInterval)
+            var s = Properties.Settings.Default;
+            bool ntrip = s.setNTRIP_isOn, radio = s.setRadio_isOn, pass = s.setPass_isOn;
+
+            saveToolStrip.Enabled = !radio && !pass;
+            saveToolStrip.ToolTipText = saveToolStrip.Enabled ? "" : (radio ? "Radio is on. Switch it off in the radio settings first." : "Serial pass-through is on. Switch it off first.");
+            loadToolStrip.Enabled = !ntrip && !pass;
+            loadToolStrip.ToolTipText = loadToolStrip.Enabled ? "" : (ntrip ? "NTRIP is on. Switch it off in the NTRIP profile list first." : "Serial pass-through is on. Switch it off first.");
+            serialPassThroughToolStripMenuItem.Enabled = !ntrip && !radio;
+            serialPassThroughToolStripMenuItem.ToolTipText = serialPassThroughToolStripMenuItem.Enabled ? "" : (ntrip ? "NTRIP is on. Switch it off in the NTRIP profile list first." : "Radio is on. Switch it off in the radio settings first.");
+        }
+
+        // Settings files can have more than one source switched on (a hand-edited or very old file; the settings windows
+        // of all versions switch the others off). Two sources on the same receiver is worse than one, so one stays:
+        // serial pass-through before the radio before NTRIP, the order in which the old windows switched the others off.
+        private void OneCorrectionSourceOnly()
+        {
+            var s = Properties.Settings.Default;
+            int on = (s.setPass_isOn ? 1 : 0) + (s.setRadio_isOn ? 1 : 0) + (s.setNTRIP_isOn ? 1 : 0);
+            if (on < 2) return;
+
+            string kept = s.setPass_isOn ? "Serial pass-through" : s.setRadio_isOn ? "Radio" : "NTRIP";
+            if (s.setPass_isOn) { s.setRadio_isOn = false; s.setNTRIP_isOn = false; }
+            else if (s.setRadio_isOn) s.setNTRIP_isOn = false;
+            if (RegistrySettings.profileLoadResult == AgLibrary.Settings.LoadResult.Ok) s.Save();
+
+            NtripErrorBox(7000, "More than one correction source",
+                "NTRIP, radio and serial pass-through cannot run together. Using " + kept + ", the others are switched off.");
+        }
+
+        private void StartNtripHost()
+        {
+            if (UseLegacyNtrip)
             {
-                return true;
+                StartLegacyNtrip();
+                return;
             }
 
-            lastCasterResolveTime = DateTime.UtcNow;
-            string actualIP = Properties.Settings.Default.setNTRIP_casterURL.Trim();
+            if (ntripHost == null)
+            {
+                ntripHost = new NtripHost(this);
+                ntripHost.Problem += OnNtripProblem;
+                ntripHost.Notice += OnNtripNotice;
+                ntripHost.Alert += OnNtripAlert;
+                ntripHost.AlertCleared += OnNtripAlertCleared;
+                ntripHost.Recovered += OnNtripRecovered;
+            }
+
+            lastNtripBytesReceived = 0;
+            ntripHost.Start();
+            if (!ntripHost.IsRunning)
+            {
+                // Nothing to connect to (no profile, a profile that is not on this computer, no address, no radio port):
+                // say what is missing instead of a card that just says Stopped.
+                isNTRIP_RequiredOn = false;
+                Log.EventWriter("NTRIP - Not started: " + ntripHost.StartProblem);
+                NtripErrorBox(7000, "NTRIP not started", ntripHost.StartProblem);
+                return;
+            }
+            Log.EventWriter("NTRIP - Client started");
+        }
+
+        private void StopNtripHost()
+        {
+            if (ntripHost != null) ntripHost.Stop();
+            if (legacyNtrip != null) legacyNtrip.Stop();
+        }
+
+        private void StartLegacyNtrip()
+        {
+            if (ntripHost != null) ntripHost.Stop();
+            if (legacyNtrip == null) legacyNtrip = new LegacyNtripClient(this);
+
+            lastNtripBytesReceived = 0;
+            if (!legacyNtrip.Start())
+            {
+                isNTRIP_RequiredOn = false;
+                NtripErrorBox(5000, "NTRIP not started", "Fill in the address of the main service first.");
+            }
+        }
+
+        //one notice per kind of problem; the client raises it on a worker thread
+        private void OnNtripProblem(string title, string message)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
 
             try
             {
-                IPAddress[] addresslist = Dns.GetHostAddresses(actualIP);
-                foreach (IPAddress address in addresslist)
+                BeginInvoke((MethodInvoker)(() =>
                 {
-                    if (address.AddressFamily == AddressFamily.InterNetwork)
-                    {
-                        string resolvedIP = address.ToString().Trim();
-                        if (resolvedIP != broadCasterIP)
-                        {
-                            broadCasterIP = resolvedIP;
-                            Properties.Settings.Default.setNTRIP_casterIP = broadCasterIP;
-                            Properties.Settings.Default.Save();
-                            Log.EventWriter("NTRIP - Caster IP resolved to: " + broadCasterIP);
-                        }
-                        return true;
-                    }
-                }
+                    Log.EventWriter("NTRIP - " + title + ": " + message);
+                    if (NtripMessagesOn) TimedMessageBox(8000, title, message);
+                }));
             }
-            catch (Exception ex)
+            catch (InvalidOperationException)
             {
-                Log.EventWriter("Catch -> NTRIP Resolve Caster IP: " + ex.ToString());
+                //closing
             }
-
-            return false;
         }
 
-        public void StartNTRIP()
-        {
-            if (isNTRIP_RequiredOn)
-            {
-                // Re-resolve the caster hostname in case its IP changed (e.g. dynamic DNS)
-                if (!ResolveCasterIP())
-                {
-                    Log.EventWriter("NTRIP - Cannot resolve caster URL: " + Properties.Settings.Default.setNTRIP_casterURL);
-                    Log.FileSaveSystemEvents(); //flush immediately for live diagnostics
-                    TimedMessageBox(2500, "NTRIP Connection Failed", "Cannot resolve caster URL: " + Properties.Settings.Default.setNTRIP_casterURL);
+        private FormYes ntripAlertForm;
+        private bool ntripAlertClosedByCode;
 
-                    if (string.IsNullOrEmpty(broadCasterIP))
+        //closes an open alert from code; this does not count as the user dismissing it
+        private void CloseNtripAlert()
+        {
+            FormYes open = ntripAlertForm;
+            if (open == null || open.IsDisposed) return;
+            ntripAlertClosedByCode = true;
+            open.Close();
+        }
+
+        //the corrections have been missing for a minute: a topmost message that comes back after every failed retry
+        private void OnNtripAlert(string title, string message)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+
+            try
+            {
+                BeginInvoke((MethodInvoker)(() =>
+                {
+                    Log.EventWriter("NTRIP - " + title + ": " + message.Replace("\r\n", " "));
+                    if (!NtripMessagesOn)
                     {
-                        //no previously known IP to fall back on - nothing to connect to
-                        ReconnectRequest();
+                        if (ntripHost != null) ntripHost.AlertClosed(false);
                         return;
                     }
-                    //otherwise fall back to the last known IP and try anyway
-                }
 
-                broadCasterPort = Properties.Settings.Default.setNTRIP_casterPort; //Select correct port (usually 80 or 2101)
-                mount = Properties.Settings.Default.setNTRIP_mount; //Insert the correct mount
-                username = Properties.Settings.Default.setNTRIP_userName; //Insert your username!
-                password = Properties.Settings.Default.setNTRIP_userPassword; //Insert your password!
-                toUDP_Port = Properties.Settings.Default.setNTRIP_sendToUDPPort; //send rtcm to which udp port
-                sendGGAInterval = Properties.Settings.Default.setNTRIP_sendGGAInterval; //how often to send fixes
-
-                //if we had a timer already, kill it
-                if (tmr != null)
-                {
-                    tmr.Dispose();
-                }
-
-                //create new timer at fast rate to start
-                if (sendGGAInterval > 0)
-                {
-                    this.tmr = new System.Windows.Forms.Timer();
-                    this.tmr.Interval = 5000;
-                    this.tmr.Tick += new EventHandler(NTRIPtick);
-                }
-
-                try
-                {
-                    // Close the socket if it is still open
-                    if (clientSocket != null && clientSocket.Connected)
+                    // A question or switching notice is open: never stack a second FormYes on it.
+                    // The alert comes back after the next failed retry.
+                    if (ntripQuestionOpen || ntripAlertForm != null)
                     {
-                        clientSocket.Shutdown(SocketShutdown.Both);
-                        System.Threading.Thread.Sleep(100);
-                        clientSocket.Close();
+                        if (ntripHost != null) ntripHost.AlertClosed(false);
+                        return;
                     }
 
-                    //NTRIP endpoint
-                    epNtrip = new IPEndPoint(IPAddress.Parse(
-                        Properties.Settings.Default.etIP_SubnetOne.ToString() + "." +
-                        Properties.Settings.Default.etIP_SubnetTwo.ToString() + "." +
-                        Properties.Settings.Default.etIP_SubnetThree.ToString() + ".255"), toUDP_Port);
-
-                    // Create the socket object
-                    clientSocket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-                    clientSocket.NoDelay = true;
-                    // Connect to server non-Blocking method
-                    clientSocket.Blocking = false;
-                    clientSocket.BeginConnect(new IPEndPoint(IPAddress.Parse(broadCasterIP), broadCasterPort), new AsyncCallback(OnConnect), clientSocket);
-
-                    Log.EventWriter("NTRIP - Connecting to IP: " + broadCasterIP.ToString() + ":" + broadCasterPort.ToString()
-                        + " To Port: " + toUDP_Port.ToString() + " Mount: " + mount);
-                    Log.FileSaveSystemEvents(); //flush immediately for live diagnostics
-                }
-                catch (Exception ex)
-                {
-                    ReconnectRequest();
-                    Log.EventWriter("Catch - > NTRIP Reconnect Request: " + ex.ToString());
-
-                    return;
-                }
-
-                isNTRIP_Connecting = true;
-                lblNTRIP_IP.Text = broadCasterIP;
-                lblMount.Text = mount;
+                    var dialog = new FormYes(title + "\r\n\r\n" + message);
+                    ntripAlertForm = dialog;
+                    ntripAlertClosedByCode = false;
+                    try
+                    {
+                        // No owner, so it also shows when AgIO is minimized; the form itself is topmost.
+                        dialog.ShowDialog();
+                    }
+                    finally
+                    {
+                        ntripAlertForm = null;
+                        dialog.Dispose();
+                        // Only a click by the user counts; the program closing it (switch, recovery) does not.
+                        if (ntripHost != null) ntripHost.AlertClosed(!ntripAlertClosedByCode);
+                    }
+                }));
             }
-            else if (isRadio_RequiredOn)
+            catch (InvalidOperationException)
             {
+                //closing
+            }
+        }
+
+        //the corrections are back: the alert has done its job
+        private void OnNtripAlertCleared()
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+
+            try
+            {
+                BeginInvoke((MethodInvoker)(() =>
+                {
+                    CloseNtripAlert();
+                }));
+            }
+            catch (InvalidOperationException)
+            {
+                //closing
+            }
+        }
+
+        //the corrections are back after an outage the user was told about: say so, also when the alert was clicked away
+        private void OnNtripRecovered(string title, string message)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+
+            try
+            {
+                BeginInvoke((MethodInvoker)(() =>
+                {
+                    Log.EventWriter("NTRIP - " + title + ": " + message);
+                    CloseNtripAlert();
+                    if (NtripMessagesOn) AskNtrip(title, message, () => { }, false);
+                }));
+            }
+            catch (InvalidOperationException)
+            {
+                //closing
+            }
+        }
+
+        //radio / serial pass-through only
+        public void StartNTRIP()
+        {
+            if (isRadio_RequiredOn)
+            {
+                SetNtripEndpoint(Properties.Settings.Default.setNTRIP_sendToUDPPort);
+
                 if (!string.IsNullOrEmpty(Properties.Settings.Default.setPort_portNameRadio))
                 {
                     // Disconnect when already connected
                     if (spRadio != null)
                     {
-                        spRadio.DataReceived -= NtripPort_DataReceived; // Fix #6a: unsubscribe BEFORE Close
                         spRadio.Close();
                         spRadio.Dispose();
                     }
@@ -368,17 +640,13 @@ namespace AgIO
             else if (isSerialPass_RequiredOn)
             {
                 toUDP_Port = Properties.Settings.Default.setNTRIP_sendToUDPPort; //send rtcm to which udp port
-                epNtrip = new IPEndPoint(IPAddress.Parse(
-                    Properties.Settings.Default.etIP_SubnetOne.ToString() + "." +
-                    Properties.Settings.Default.etIP_SubnetTwo.ToString() + "." +
-                    Properties.Settings.Default.etIP_SubnetThree.ToString() + ".255"), toUDP_Port);
+                SetNtripEndpoint(toUDP_Port);
 
                 if (!string.IsNullOrEmpty(Properties.Settings.Default.setPort_portNameRadio))
                 {
                     // Disconnect when already connected
                     if (spRadio != null)
                     {
-                        spRadio.DataReceived -= NtripPort_DataReceived; // Fix #6b: unsubscribe BEFORE Close
                         spRadio.Close();
                         spRadio.Dispose();
                     }
@@ -389,8 +657,6 @@ namespace AgIO
                     spRadio.DataReceived += NtripPort_DataReceived;
                     isNTRIP_Connecting = false;
                     isNTRIP_Connected = true;
-                    lblWatch.Text = "RTCM Serial";
-
 
                     try
                     {
@@ -411,20 +677,10 @@ namespace AgIO
 
         private void ReconnectRequest()
         {
-            //TimedMessageBox(2000, "NTRIP Not Connected", " Reconnect Request");
             ntripCounter = 15;
             isNTRIP_Connected = false;
             isNTRIP_Starting = false;
             isNTRIP_Connecting = false;
-            isNTRIP_AuthSent = false;
-            bytesSinceConnected = 0;
-
-            //if we had a timer already, kill it
-            if (tmr != null)
-            {
-                tmr.Dispose();
-                tmr = null; // Fix #8: null after Dispose so IncrementNTRIPWatchDog cannot access a disposed Timer
-            }
         }
 
         private void IncrementNTRIPWatchDog()
@@ -434,256 +690,25 @@ namespace AgIO
 
             //Thinks is connected but not receiving anything
             if (NTRIP_Watchdog++ > 30 && isNTRIP_Connected)
+            {
+                Log.EventWriter("NTRIP - No data from radio / serial for 30 s, reconnecting");
                 ReconnectRequest();
-
-            //Once all connected set the timer GGA to NTRIP Settings
-            if (sendGGAInterval > 0 && tmr != null && ntripCounter == 40) tmr.Interval = sendGGAInterval * 1000;
-        }
-
-        private void SendAuthorization()
-        {
-            //already sent, now waiting on the caster's response - see OnAddMessage
-            if (isNTRIP_AuthSent) return;
-
-            // Check we are connected
-            if (clientSocket == null || !clientSocket.Connected)
-            {
-                //TimedMessageBox(2000, gStr.gsNTRIPNotConnected, " At the StartNTRIP() ");
-                ReconnectRequest();
-                return;
-            }
-
-            // Read the message from settings and send it
-            try
-            {
-                if (!Properties.Settings.Default.setNTRIP_isTCP)
-                {
-                    //encode user and password
-                    string auth = ToBase64(username + ":" + password);
-
-                    //grab location sentence
-                    BuildGGA();
-                    GGASentence = sbGGA.ToString();
-
-                    string htt;
-                    if (Properties.Settings.Default.setNTRIP_isHTTP10) htt = "1.0";
-                    else htt = "1.1";
-
-                    //Build authorization string
-                    string str = "GET /" + mount + " HTTP/" + htt + "\r\n";
-                    str += "User-Agent: NTRIP AgOpenGPSClient/6.4\r\n";
-                    str += "Authorization: Basic " + auth + "\r\n"; //This line can be removed if no authorization is needed
-                    str += "Ntrip-GGA: " + GGASentence.TrimEnd('\r', '\n') + "\r\n"; // VRS servers REQUIRE position data to generate virtual reference station
-                    str += "Accept: */*\r\nConnection: close\r\n";
-                    str += "\r\n";
-
-                    // Convert to byte array and send.
-                    Byte[] byteDateLine = Encoding.ASCII.GetBytes(str.ToCharArray());
-                    clientSocket.Send(byteDateLine, byteDateLine.Length, 0);
-
-                    //enable to periodically send GGA sentence to server.
-                    if (sendGGAInterval > 0) tmr.Enabled = true;
-
-                    //request sent - wait for the caster's HTTP response before declaring connected (see OnAddMessage)
-                    isNTRIP_AuthSent = true;
-                    isNTRIP_Starting = false;
-                }
-                else
-                {
-                    //raw TCP passthrough, no HTTP handshake to validate
-                    isNTRIP_Connected = true;
-                    isNTRIP_Starting = false;
-                    isNTRIP_Connecting = false;
-                }
-            }
-            catch (Exception ex)
-            {
-                ReconnectRequest();
-                Log.EventWriter("Catch - > NTRIP Send Authourization: " + ex.ToString());
             }
         }
 
-        private List<int> allowedMessageIDs = new List<int>
-        {
-            1005, // Stationary RTK reference station
-            1006, // Stationary RTK reference station ARP with antenna height
-            1074, // GPS MSM4
-            1075, // GPS MSM5
-            1076, // GPS MSM6
-            1077, // GPS MSM7
-            1084, // GLONASS MSM4
-            1085, // GLONASS MSM5
-            1086, // GLONASS MSM6
-            1087, // GLONASS MSM7
-            1094, // Galileo MSM4
-            1095, // Galileo MSM5
-            1096, // Galileo MSM6
-            1097, // Galileo MSM7
-            1124, // BeiDou MSM4
-            1125, // BeiDou MSM5
-            1126, // BeiDou MSM6
-            1127, // BeiDou MSM7
-            1230 // GLONASS Code‐Phase Biases
-        };
-
-        public void UpdateAllowedMessageIDs(List<int> newIDs)
-        {
-            allowedMessageIDs = newIDs;
-        }
-
-        private byte[] FilterRTCMData(byte[] data)
-        {
-            if (allowedMessageIDs == null || allowedMessageIDs.Count == 0)
-            {
-                return data;
-            }
-
-            List<byte> filteredData = new List<byte>();
-            int i = 0;
-
-            while (i < data.Length - 5)
-            {
-                // Check for RTCM 3.x preamble (0xD3)
-                if (data[i] == 0xD3)
-                {
-                    // Extract message length (10 bits from bytes 1-2)
-                    // Byte 1: 6 reserved bits + upper 2 bits of length
-                    // Byte 2: lower 8 bits of length
-                    int messageLength = ((data[i + 1] & 0x03) << 8) | data[i + 2];
-
-                    // Check if we have enough data for the complete message
-                    if (i + 3 + messageLength + 3 > data.Length)
-                    {
-                        break; // Incomplete message
-                    }
-
-                    // Extract message ID (12 bits from first 1.5 bytes of payload)
-                    int messageID = (data[i + 3] << 4) | (data[i + 4] >> 4);
-
-                    if (allowedMessageIDs.Contains(messageID))
-                    {
-                        // Copy entire message: preamble(1) + length(2) + payload(messageLength) + CRC(3)
-                        int totalMessageSize = 3 + messageLength + 3;
-                        filteredData.AddRange(data.Skip(i).Take(totalMessageSize));
-                    }
-
-                    // Move to next message
-                    i += 3 + messageLength + 3;
-                }
-                else
-                {
-                    i++; // Search for next preamble
-                }
-            }
-
-            return filteredData.ToArray();
-        }
-
+        //data from the radio or serial pass-through port; the internet client does not come through here
         public void OnAddMessage(byte[] data)
         {
-            //the first reply after sending the request is the caster's HTTP response - validate it
-            //before treating anything as RTCM data
-            if (isNTRIP_AuthSent && !isNTRIP_Connected && !Properties.Settings.Default.setNTRIP_isTCP)
-            {
-                string response = Encoding.ASCII.GetString(data);
-                int headerEnd = response.IndexOf("\r\n\r\n", StringComparison.Ordinal);
-                string headerText = headerEnd >= 0 ? response.Substring(0, headerEnd) : response;
-
-                if (headerText.Contains("200"))
-                {
-                    isNTRIP_Connected = true;
-                    isNTRIP_Connecting = false;
-                    bytesSinceConnected = 0;
-                    //the header itself is legitimate traffic - some casters (e.g. a "nearest
-                    //mountpoint" alias) need a moment after this to resolve a real station and
-                    //start streaming, so don't let the watchdog fire in that gap
-                    NTRIP_Watchdog = 0;
-                    Log.EventWriter("NTRIP - Caster accepted connection");
-                    Log.FileSaveSystemEvents(); //flush immediately for live diagnostics
-
-                    //some casters send the first RTCM data in the same read as the "200 OK"
-                    //header - keep it instead of discarding it below
-                    int bodyStart = headerEnd >= 0 ? headerEnd + 4 : data.Length;
-                    if (bodyStart >= data.Length) return;
-
-                    byte[] body = new byte[data.Length - bodyStart];
-                    Array.Copy(data, bodyStart, body, 0, body.Length);
-                    data = body;
-                    //fall through to process the leftover RTCM bytes below
-                }
-                else
-                {
-                    string firstLine = response.Split('\r')[0];
-                    Log.EventWriter("NTRIP - Caster rejected connection: " + firstLine);
-                    TimedMessageBox(2500, "NTRIP Connection Rejected", firstLine);
-                    ReconnectRequest();
-                    Log.FileSaveSystemEvents(); //flush immediately for live diagnostics
-                    return;
-                }
-            }
-
-            // Filter the RTCM stream before updating statistics or sending it.
-            byte[] filteredData = FilterRTCMData(data);
-            if (filteredData.Length < 5)
-            {
-                return;
-            }
-
             //update gui with stats
-            tripBytes += (uint)filteredData.Length;
-
-            //only count genuine RTCM3 frames (sync byte 0xD3) - a caster can still send extra
-            //protocol/error text after its initial "200 OK" before closing the connection
-            if (data.Length > 0 && data[0] == 0xD3) bytesSinceConnected += (uint)data.Length;
-
-            if (isViewAdvanced && isNTRIP_RequiredOn)
-            {
-                int mess = 0;
-                //lblPacketSize.Text = data.Length.ToString();
-
-                try
-                {
-                    lblStationID.Text = (((filteredData[4] & 15) << 8) + (filteredData[5])).ToString();
-
-                    for (int i = 0; i < filteredData.Length - 5; i++)
-                    {
-
-                        if (filteredData[i] == 211 && (filteredData[i + 1] >> 2) == 0)
-                        {
-                            mess = ((filteredData[i + 3] << 4) + (filteredData[i + 4] >> 4));
-                            if (mess > 1000 && mess < 1231)
-                            {
-                                rList.Add(mess);
-                                i += (filteredData[i + 1] << 6) + (filteredData[i + 2]) + 5;
-                                if (i + 1 < filteredData.Length && filteredData[i + 1] != 211)
-                                {
-                                    //rList.Clear();
-                                    //break;
-                                }
-                            }
-                            else
-                            {
-                                rList.Clear();
-                                break;
-                            }
-                        }
-                    }
-                }
-                catch
-                {
-                    //MessageBox.Show("Error");
-                }
-            }
+            tripBytes += (uint)data.Length;
 
             //reset watchdog since we have updated data
             NTRIP_Watchdog = 0;
 
-            traffic.cntrGPSIn++;
-            traffic.cntrGPSInBytes += filteredData.Length;
-            lblToGPS.Text = filteredData.Length.ToString();
+            if (isUiActive) lblToGPS.Text = data.Length.ToString();
 
-            // Send the filtered RTCM stream once without artificial packetization or timer delay.
-            SendNTRIP(filteredData);
+            //send it
+            SendNTRIP(data);
         }
 
         public void SendNTRIP(byte[] data)
@@ -698,152 +723,6 @@ namespace AgIO
             if (isSendToUDP)
             {
                 SendUDPMessage(data, epNtrip);
-            }
-        }
-
-        public void SendGGA()
-        {
-            //timer may have brought us here so return if not connected
-            if (!isNTRIP_Connected)
-                return;
-            // Check we are connected
-            if (clientSocket == null || !clientSocket.Connected)
-            {
-                ReconnectRequest();
-                return;
-            }
-
-            // Read the message from the text box and send it
-            try
-            {
-                isNTRIP_Sending = true;
-                BuildGGA();
-                string str = sbGGA.ToString();
-
-                Byte[] byteDateLine = Encoding.ASCII.GetBytes(str.ToCharArray());
-                clientSocket.Send(byteDateLine, byteDateLine.Length, 0);
-            }
-            catch (Exception ex)
-            {
-                Log.EventWriter("Catch - > Send GGA" + ex.ToString());
-
-                ReconnectRequest();
-            }
-        }
-        private void NTRIPtick(object o, EventArgs e)
-        {
-            SendGGA();
-        }
-
-        public void OnConnect(IAsyncResult ar)
-        {
-            Socket sock = (Socket)ar.AsyncState;
-
-            // Check if we were sucessfull
-            try
-            {
-                //a stale callback from a socket that has since been replaced by a newer connection attempt
-                if (sock != clientSocket) return;
-
-                sock.EndConnect(ar);
-
-                if (sock.Connected)
-                    sock.BeginReceive(casterRecBuffer, 0, casterRecBuffer.Length, SocketFlags.None, new AsyncCallback(OnRecievedData), sock);
-            }
-            catch (Exception ex)
-            {
-                //only react if this is still the current connection attempt
-                bool isCurrent = (sock == clientSocket);
-                if (isCurrent)
-                {
-                    try { sock.Close(); } catch { /* already closed/disposed */ }
-                }
-
-                //marshal logging to the UI thread too - Log.sbEvents is not thread-safe
-                //and is otherwise only ever touched from there
-                string exDetails = ex.ToString();
-                string message = ex.Message;
-                BeginInvoke((MethodInvoker)(() =>
-                {
-                    Log.EventWriter("Catch -> NTRIP OnConnect: " + exDetails);
-                    Log.FileSaveSystemEvents(); //flush immediately for live diagnostics
-
-                    if (isCurrent)
-                    {
-                        TimedMessageBox(2500, "NTRIP Connection Failed", message);
-                        ReconnectRequest();
-                    }
-                }));
-            }
-        }
-
-        public void OnRecievedData(IAsyncResult ar)
-        {
-            // Check if we got any data
-            try
-            {
-                Socket sock = (Socket)ar.AsyncState;
-
-                //a stale callback from a socket that has since been replaced by a newer connection attempt
-                if (sock != clientSocket) return;
-
-                int nBytesRec = sock.EndReceive(ar);
-                if (nBytesRec > 0)
-                {
-                    byte[] localMsg = new byte[nBytesRec];
-                    Array.Copy(casterRecBuffer, localMsg, nBytesRec);
-
-                    BeginInvoke((MethodInvoker)(() => OnAddMessage(localMsg)));
-                    sock.BeginReceive(casterRecBuffer, 0, casterRecBuffer.Length, SocketFlags.None, new AsyncCallback(OnRecievedData), sock);
-                }
-                else
-                {
-                    // If no data was recieved then the connection is probably dead.
-                    // Some casters reject a bad mountpoint/credentials this way - by closing
-                    // the connection without ever sending an HTTP response.
-                    Console.WriteLine("Client {0}, disconnected", sock.RemoteEndPoint);
-                    sock.Shutdown(SocketShutdown.Both);
-                    sock.Close();
-
-                    //evaluate state lazily on the UI thread - it may already have been resolved
-                    //(e.g. a rejection response that arrived just before this close notification)
-                    BeginInvoke((MethodInvoker)(() =>
-                    {
-                        //this attempt was already handled by another event (typically the caster's
-                        //rejection text, processed a moment before this close notification)
-                        if (!isNTRIP_Connecting && !isNTRIP_Connected)
-                        {
-                            return;
-                        }
-
-                        //a caster can send "200 OK" and still reject the mountpoint by closing again
-                        //right away, before any real RTCM data ever flows - treat that as a rejection too
-                        bool wasAwaitingResponse = isNTRIP_AuthSent && (!isNTRIP_Connected || bytesSinceConnected == 0);
-
-                        if (wasAwaitingResponse)
-                        {
-                            Log.EventWriter("NTRIP - Caster closed connection without sending any RTCM data (check mountpoint/credentials)");
-                            TimedMessageBox(2500, "NTRIP Connection Rejected", "Caster closed the connection without sending any data (check mountpoint/credentials)");
-                        }
-                        else
-                        {
-                            Log.EventWriter("NTRIP - Connection closed by caster (was connected: " + isNTRIP_Connected + ", auth sent: " + isNTRIP_AuthSent + ")");
-                        }
-                        Log.FileSaveSystemEvents(); //flush immediately for live diagnostics
-                        ReconnectRequest();
-                    }));
-                }
-            }
-            catch (Exception ex)
-            {
-                //marshal logging to the UI thread - Log.sbEvents is not thread-safe
-                //and is otherwise only ever touched from there
-                string exDetails = ex.ToString();
-                BeginInvoke((MethodInvoker)(() =>
-                {
-                    Log.EventWriter("Catch -> NTRIP OnRecievedData: " + exDetails);
-                    Log.FileSaveSystemEvents(); //flush immediately for live diagnostics
-                }));
             }
         }
 
@@ -865,11 +744,6 @@ namespace AgIO
 
                     BeginInvoke((MethodInvoker)(() => OnAddMessage(localMsg)));
                 }
-                else
-                {
-                    // If no data was recieved then the connection is probably dead
-                    // TODO: What can we do?
-                }
             }
             catch (Exception)
             {
@@ -877,25 +751,11 @@ namespace AgIO
             }
         }
 
-        private string ToBase64(string str)
-        {
-            Encoding asciiEncoding = Encoding.ASCII;
-            byte[] byteArray = new byte[asciiEncoding.GetByteCount(str)];
-            byteArray = asciiEncoding.GetBytes(str);
-            return Convert.ToBase64String(byteArray, 0, byteArray.Length);
-        }
-
         private void ShutDownNTRIP()
         {
-            if (clientSocket != null && clientSocket.Connected)
+            if (isNTRIP_RequiredOn)
             {
-                //shut it down
-                clientSocket.Shutdown(SocketShutdown.Both);
-                clientSocket.Close();
-                System.Threading.Thread.Sleep(500);
-
-                //start it up again
-                ReconnectRequest();
+                StopNtripHost();
 
                 //Also stop the requests now
                 isNTRIP_RequiredOn = false;
@@ -913,125 +773,5 @@ namespace AgIO
             }
         }
 
-        private void SettingsShutDownNTRIP()
-        {
-            if (clientSocket != null && clientSocket.Connected)
-            {
-                clientSocket.Shutdown(SocketShutdown.Both);
-                clientSocket.Close();
-                System.Threading.Thread.Sleep(500);
-                ReconnectRequest();
-            }
-
-            if (spRadio != null && spRadio.IsOpen)
-            {
-                spRadio.Close();
-                spRadio.Dispose();
-                spRadio = null;
-                ReconnectRequest();
-            }
-        }
-
-        //calculate the NMEA checksum to stuff at the end
-        public string CalculateChecksum(string Sentence)
-        {
-            int sum = 0, inx;
-            char[] sentence_chars = Sentence.ToCharArray();
-            char tmp;
-
-            // All character xor:ed results in the trailing hex checksum
-            // The checksum calc starts after '$' and ends before '*'
-            for (inx = 1; ; inx++)
-            {
-                tmp = sentence_chars[inx];
-
-                // Indicates end of data and start of checksum
-                if (tmp == '*')
-                    break;
-                sum ^= tmp;    // Build checksum
-            }
-
-            // Calculated checksum converted to a 2 digit hex string
-            return String.Format("{0:X2}", sum);
-        }
-
-        private readonly StringBuilder sbGGA = new StringBuilder();
-
-        private void BuildGGA()
-        {
-            double latitude = 0;
-            double longitude = 0;
-
-            if (Properties.Settings.Default.setNTRIP_isGGAManual)
-            {
-                latitude = Properties.Settings.Default.setNTRIP_manualLat;
-                longitude = Properties.Settings.Default.setNTRIP_manualLon;
-            }
-            else
-            {
-                latitude = this.latitude;
-                longitude = this.longitude;
-            }
-
-            //convert to DMS from Degrees
-            double latMinu = latitude;
-            double longMinu = longitude;
-
-            double latDeg = (int)latitude;
-            double longDeg = (int)longitude;
-
-            latMinu -= latDeg;
-            longMinu -= longDeg;
-
-            latMinu = Math.Round(latMinu * 60.0, 7);
-            longMinu = Math.Round(longMinu * 60.0, 7);
-
-            latDeg *= 100.0;
-            longDeg *= 100.0;
-
-            double latNMEA = latMinu + latDeg;
-            double longNMEA = longMinu + longDeg;
-
-            char NS = 'W';
-            char EW = 'N';
-            if (latitude >= 0) NS = 'N';
-            else NS = 'S';
-            if (longitude >= 0) EW = 'E';
-            else EW = 'W';
-
-            //sbGGA.Clear();
-            //sbGGA.Append("$GPGGA,");
-            //sbGGA.Append(DateTime.Now.ToString("HHmmss.00,", CultureInfo.InvariantCulture));
-            //sbGGA.Append(Math.Abs(latNMEA).ToString("0000.000", CultureInfo.InvariantCulture)).Append(',').Append(NS).Append(',');
-            //sbGGA.Append(Math.Abs(longNMEA).ToString("00000.000", CultureInfo.InvariantCulture)).Append(',').Append(EW);
-            //sbGGA.Append(",1,10,1,43.4,M,46.4,M,5,0*");
-
-            //sbGGA.Append(CalculateChecksum(sbGGA.ToString()));
-            //sbGGA.Append("\r\n");
-            sbGGA.Clear();
-            sbGGA.Append("$GPGGA,");
-            sbGGA.Append(DateTime.Now.ToString("HHmmss.00,", CultureInfo.InvariantCulture));
-            sbGGA.Append(Math.Abs(latNMEA).ToString("0000.000", CultureInfo.InvariantCulture)).Append(',').Append(NS).Append(',');
-            sbGGA.Append(Math.Abs(longNMEA).ToString("00000.000", CultureInfo.InvariantCulture)).Append(',').Append(EW);
-            sbGGA.Append(',').Append(fixQualityData.ToString()).Append(',');
-            sbGGA.Append(satellitesData.ToString()).Append(',');
-
-            if (hdopData > 0) sbGGA.Append(hdopData.ToString("0.##", CultureInfo.InvariantCulture)).Append(',');
-
-            else sbGGA.Append("1,");
-
-            sbGGA.Append(altitudeData.ToString("0.###", CultureInfo.InvariantCulture)).Append(',');
-            sbGGA.Append("M,");
-            sbGGA.Append("46.4,M,");  //udulation
-            sbGGA.Append(ageData.ToString("0.#", CultureInfo.InvariantCulture)).Append(','); //age
-            sbGGA.Append("0*");
-
-            sbGGA.Append(CalculateChecksum(sbGGA.ToString()));
-            sbGGA.Append("\r\n");
-            /*
-        $GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,5,0*47
-           0     1      2      3    4      5 6  7  8   9    10 11  12 13  14
-                Time      Lat       Lon     FixSatsOP Alt */
-        }
     }
 }

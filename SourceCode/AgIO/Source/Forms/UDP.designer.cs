@@ -304,6 +304,8 @@ namespace AgIO
 
         #region Send UDP
 
+        // Corrections from the NTRIP client go out from its own thread. Unlike SendUDPMessage this
+        // never touches the UI-thread-only monitor log, so it is safe to call from there.
         public void SendNtripDatagram(byte[] data)
         {
             IPEndPoint endPoint = epNtrip;
@@ -316,9 +318,11 @@ namespace AgIO
             }
             catch (Exception)
             {
+                //the socket is closing or the network is gone; the client keeps running
             }
         }
 
+        /// <summary>Where the NTRIP datagrams go: the module subnet's broadcast address on the given port.</summary>
         public void SetNtripEndpoint(int port)
         {
             epNtrip = new IPEndPoint(IPAddress.Parse(
@@ -481,7 +485,7 @@ namespace AgIO
                 return;
             }
 
-            if (!isViewAdvanced || !isAppInFocus) return;
+            if (!isViewAdvanced || !isUiActive) return;
 
             lblPing.Text = ping;
             lblSteerAngle.Text = steerAngle;
@@ -500,7 +504,7 @@ namespace AgIO
                 return;
             }
 
-            if (!isViewAdvanced || !isAppInFocus) return;
+            if (!isViewAdvanced || !isUiActive) return;
 
             lblPingMachine.Text = ping;
             lbl1To8.Text = inputs1To8;
